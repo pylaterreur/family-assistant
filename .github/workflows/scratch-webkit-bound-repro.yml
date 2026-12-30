@@ -1,0 +1,121 @@
+name: Scratch WebKit bound repro
+on:
+  push:
+    branches: [scratch/ios-webkit-bound-repro]
+permissions:
+  contents: read
+env:
+  BASE_SHA: f2b2d4c9d349ad0312af2d1f971a7d212401d90c
+  NEW_TESTS: >-
+    -only-testing:FamilyAssistantTests/AuthManagerTests/testLoginSignsInWhenWebKitNeverTakesTheSessionCookies
+    -only-testing:FamilyAssistantTests/AuthManagerTests/testLoginFailsWhenTheSessionBridgeIsRejected
+    -only-testing:FamilyAssistantTests/AuthManagerTests/testLogoutSignsOutWhenWebKitNeverFinishesClearingWebsiteData
+jobs:
+  repro:
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: ios/FamilyAssistant
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+      - name: Show toolchain
+        run: xcodebuild -version
+      - name: Ensure watchOS platform is installed
+        run: |
+          if xcrun simctl list runtimes | grep -q 'watchOS'; then
+            echo "watchOS runtime already installed"
+          else
+            xcodebuild -downloadPlatform watchOS
+          fi
+      - name: Select iOS simulator
+        id: sim
+        run: |
+          UDID=$(xcrun simctl list devices available --json | python3 -c "
+          import json, sys
+          devices = json.load(sys.stdin)['devices']
+          candidates = [
+              device
+              for runtime, devs in devices.items()
+              if 'iOS' in runtime
+              for device in devs
+              if device.get('isAvailable') and device['name'].startswith('iPhone')
+          ]
+          print(candidates[0]['udid'] if candidates else '')
+          ")
+          if [ -z "$UDID" ]; then
+            echo "No available iPhone simulator found" >&2
+            exit 1
+          fi
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+      - name: Put back the base AuthManager.swift (tests stay new)
+        run: |
+          git cat-file -e "$BASE_SHA^{commit}" || git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git checkout "$BASE_SHA" -- FamilyAssistant/Auth/AuthManager.swift
+          git status --short
+      - name: Build for testing (before)
+        run: |
+          set -o pipefail
+          xcodebuild build-for-testing \
+            -project FamilyAssistant.xcodeproj \
+            -scheme FamilyAssistant \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            -clonedSourcePackagesDirPath "${RUNNER_TEMP}/SourcePackages" \
+            -testProductsPath "${RUNNER_TEMP}/before.xctestproducts" \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=YES \
+            ARCHS=arm64 \
+            DEBUG_INFORMATION_FORMAT=dwarf
+      - name: Boot simulator
+        run: |
+          xcrun simctl boot "${{ steps.sim.outputs.udid }}" || true
+          xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
+      - name: New tests before the fix (stall tests expected to fail)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          xcodebuild test-without-building \
+            -testProductsPath "${RUNNER_TEMP}/before.xctestproducts" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            $NEW_TESTS \
+            -resultBundlePath "${RUNNER_TEMP}/before.xcresult"
+      - name: Restore the fixed AuthManager.swift
+        run: |
+          git checkout HEAD -- FamilyAssistant/Auth/AuthManager.swift
+          git status --short
+      - name: Build for testing (after)
+        run: |
+          set -o pipefail
+          xcodebuild build-for-testing \
+            -project FamilyAssistant.xcodeproj \
+            -scheme FamilyAssistant \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            -clonedSourcePackagesDirPath "${RUNNER_TEMP}/SourcePackages" \
+            -testProductsPath "${RUNNER_TEMP}/after.xctestproducts" \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=YES \
+            ARCHS=arm64 \
+            DEBUG_INFORMATION_FORMAT=dwarf
+      - name: New tests after the fix, 20 iterations
+        run: |
+          set -o pipefail
+          xcodebuild test-without-building \
+            -testProductsPath "${RUNNER_TEMP}/after.xctestproducts" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            $NEW_TESTS \
+            -test-iterations 20 \
+            -resultBundlePath "${RUNNER_TEMP}/after.xcresult"
+      - name: AuthManagerTests after the fix, 5 iterations
+        run: |
+          set -o pipefail
+          xcodebuild test-without-building \
+            -testProductsPath "${RUNNER_TEMP}/after.xctestproducts" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -only-testing:FamilyAssistantTests/AuthManagerTests \
+            -test-iterations 5 \
+            -resultBundlePath "${RUNNER_TEMP}/after-class.xcresult"
