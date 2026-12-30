@@ -12,8 +12,8 @@ env:
     -only-testing:FamilyAssistantTests/AuthManagerTests/testLogoutSignsOutWhenWebKitNeverFinishesClearingWebsiteData
 jobs:
   repro:
-    runs-on: macos-26
-    timeout-minutes: 60
+    runs-on: macos-26-intel
+    timeout-minutes: 120
     defaults:
       run:
         working-directory: ios/FamilyAssistant
@@ -68,7 +68,7 @@ jobs:
             -testProductsPath "${RUNNER_TEMP}/before.xctestproducts" \
             CODE_SIGNING_ALLOWED=NO \
             ONLY_ACTIVE_ARCH=YES \
-            ARCHS=arm64 \
+            ARCHS=x86_64 \
             DEBUG_INFORMATION_FORMAT=dwarf
       - name: Boot simulator
         run: |
@@ -99,7 +99,7 @@ jobs:
             -testProductsPath "${RUNNER_TEMP}/after.xctestproducts" \
             CODE_SIGNING_ALLOWED=NO \
             ONLY_ACTIVE_ARCH=YES \
-            ARCHS=arm64 \
+            ARCHS=x86_64 \
             DEBUG_INFORMATION_FORMAT=dwarf
       - name: New tests after the fix, 20 iterations
         run: |
@@ -119,3 +119,21 @@ jobs:
             -only-testing:FamilyAssistantTests/AuthManagerTests \
             -test-iterations 5 \
             -resultBundlePath "${RUNNER_TEMP}/after-class.xcresult"
+      - name: Full unit-test bundle after the fix (as CI's unit-tests job)
+        run: |
+          set -o pipefail
+          xcodebuild test-without-building \
+            -testProductsPath "${RUNNER_TEMP}/after.xctestproducts" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -only-testing:FamilyAssistantTests \
+            -resultBundlePath "${RUNNER_TEMP}/after-unit.xcresult"
+      - name: Build watch app and complications after the fix (as CI's watch-build job)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project FamilyAssistant.xcodeproj \
+            -scheme FamilyAssistantWatch \
+            -destination 'generic/platform=watchOS' \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedDataWatch" \
+            -clonedSourcePackagesDirPath "${RUNNER_TEMP}/SourcePackages" \
+            CODE_SIGNING_ALLOWED=NO
