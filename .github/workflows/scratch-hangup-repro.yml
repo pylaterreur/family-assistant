@@ -1,0 +1,94 @@
+name: Scratch hangup repro
+on:
+  push:
+    branches: [scratch/ios-hangup-repro]
+permissions:
+  contents: read
+jobs:
+  repro:
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: ios/FamilyAssistant
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          sysctl -n hw.ncpu hw.activecpu || true
+      - name: Ensure watchOS platform is installed
+        run: |
+          if xcrun simctl list runtimes | grep -q 'watchOS'; then
+            echo "watchOS runtime already installed"
+          else
+            xcodebuild -downloadPlatform watchOS
+          fi
+      - name: Select iOS simulator
+        id: sim
+        run: |
+          UDID=$(xcrun simctl list devices available --json | python3 -c "
+          import json, sys
+          devices = json.load(sys.stdin)['devices']
+          candidates = [
+              device
+              for runtime, devs in devices.items()
+              if 'iOS' in runtime
+              for device in devs
+              if device.get('isAvailable') and device['name'].startswith('iPhone')
+          ]
+          print(candidates[0]['udid'] if candidates else '')
+          ")
+          if [ -z "$UDID" ]; then
+            echo "No available iPhone simulator found" >&2
+            exit 1
+          fi
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+      - name: Build for testing
+        run: |
+          set -o pipefail
+          xcodebuild build-for-testing \
+            -project FamilyAssistant.xcodeproj \
+            -scheme FamilyAssistant \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            -clonedSourcePackagesDirPath "${RUNNER_TEMP}/SourcePackages" \
+            -testProductsPath "${RUNNER_TEMP}/FamilyAssistant.xctestproducts" \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=YES \
+            ARCHS=arm64 \
+            DEBUG_INFORMATION_FORMAT=dwarf
+      - name: Boot simulator
+        run: |
+          xcrun simctl boot "${{ steps.sim.outputs.udid }}" || true
+          xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
+      - name: Forced interleavings (legacy fake expected to fail)
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          xcodebuild test-without-building \
+            -testProductsPath "${RUNNER_TEMP}/FamilyAssistant.xctestproducts" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -only-testing:FamilyAssistantTests/HangupInterleavingReproTests \
+            -test-iterations 5 \
+            -resultBundlePath "${RUNNER_TEMP}/forced.xcresult"
+      - name: Verbatim test with the pre-1908 fake, 300 iterations
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          xcodebuild test-without-building \
+            -testProductsPath "${RUNNER_TEMP}/FamilyAssistant.xctestproducts" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -only-testing:FamilyAssistantTests/HangupLegacyFakeReproTests/testLegacyFakeHangupWhileAttaching \
+            -test-iterations 300 \
+            -resultBundlePath "${RUNNER_TEMP}/legacy.xcresult"
+      - name: Verbatim test with the current fake, 300 iterations
+        run: |
+          set -o pipefail
+          xcodebuild test-without-building \
+            -testProductsPath "${RUNNER_TEMP}/FamilyAssistant.xctestproducts" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -only-testing:FamilyAssistantTests/LiveInteractionsTests/testHangupWhileAttachingCompletesWithoutStartingMedia \
+            -test-iterations 300 \
+            -resultBundlePath "${RUNNER_TEMP}/current.xcresult"

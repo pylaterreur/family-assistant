@@ -262,3 +262,192 @@ final class LiveInteractionsTests: XCTestCase {
         XCTAssertFalse(String(describing: client.lastError).contains("secret"))
     }
 }
+
+// MARK: - Scratch repro (not for upstream)
+
+/// `FakeGeminiLiveSocket` as it was before PR 1908 (f801a615^), renamed, plus a
+/// hook between the buffer check and the waiter registration, and two probes.
+final class LegacyFakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
+    private(set) var sentFrames: [String] = []
+    private(set) var didClose = false
+
+    private var buffered: [Result<Data?, Error>] = []
+    private var waiter: CheckedContinuation<Data?, Error>?
+    var suspendSend = false
+    var onSendSuspended: (() -> Void)?
+    private var sendWaiter: CheckedContinuation<Void, Error>?
+    var onReceiveChecked: (() -> Void)?
+
+    var bufferedCount: Int { buffered.count }
+    var hasWaiter: Bool { waiter != nil }
+
+    func send(_ text: String) async throws {
+        sentFrames.append(text)
+        if suspendSend {
+            try await withCheckedThrowingContinuation {
+                sendWaiter = $0
+                onSendSuspended?()
+            }
+        }
+    }
+
+    func receive() async throws -> Data? {
+        if !buffered.isEmpty {
+            return try buffered.removeFirst().get()
+        }
+        onReceiveChecked?()
+        return try await withCheckedThrowingContinuation { continuation in
+            waiter = continuation
+        }
+    }
+
+    func close() {
+        didClose = true
+        sendWaiter?.resume(throwing: CancellationError())
+        sendWaiter = nil
+        if let waiter {
+            self.waiter = nil
+            waiter.resume(throwing: CancellationError())
+        }
+    }
+
+    func push(_ json: String) {
+        let data = Data(json.utf8)
+        if let waiter {
+            self.waiter = nil
+            waiter.resume(returning: data)
+        } else {
+            buffered.append(.success(data))
+        }
+    }
+}
+
+/// Parks the first thread that calls `hit()` until `release()`, and lets the
+/// main actor wait until that has happened.
+final class OneShotGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    private var waiter: CheckedContinuation<Void, Never>?
+    private let semaphore = DispatchSemaphore(value: 0)
+    private(set) var hitOnMainThread: Bool?
+
+    func hit() {
+        let isMain = Thread.isMainThread
+        let (first, pending): (Bool, CheckedContinuation<Void, Never>?) = lock.withLock {
+            if fired { return (false, nil) }
+            fired = true
+            hitOnMainThread = isMain
+            let pending = waiter
+            waiter = nil
+            return (true, pending)
+        }
+        guard first else { return }
+        pending?.resume()
+        semaphore.wait()
+    }
+
+    @MainActor
+    func waitUntilHit() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let already: Bool = lock.withLock {
+                if fired { return true }
+                waiter = continuation
+                return false
+            }
+            if already { continuation.resume() }
+        }
+    }
+
+    func release() { semaphore.signal() }
+}
+
+@MainActor
+final class HangupLegacyFakeReproTests: XCTestCase {
+    private func frame(_ text: String) throws -> JSONValue {
+        try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
+    }
+
+    /// `LiveInteractionsTests.testHangupWhileAttachingCompletesWithoutStartingMedia`
+    /// verbatim, against the pre-1908 fake, plus a probe of where the frame went.
+    func testLegacyFakeHangupWhileAttaching() async throws {
+        let socket = LegacyFakeGeminiLiveSocket()
+        let client = try LiveInteractionsWebSocketClient(session: interactionFixture(.websocket, duplex: true)) { _ in socket }
+        var events = client.events.makeAsyncIterator()
+        client.connect()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while socket.sentFrames.isEmpty && ContinuousClock.now < deadline { await Task.yield() }
+        client.close()
+        socket.push(#"{"event_type":"interaction.connected"}"#)
+        while socket.sentFrames.count < 2 && ContinuousClock.now < deadline { await Task.yield() }
+        XCTAssertEqual(try socket.sentFrames.map { try frame($0)["event_type"]?.stringValue },
+                       ["interaction.connect", "interaction.complete"])
+        XCTAssertEqual(socket.bufferedCount, 0,
+                       "PROBE frame left in buffer, receive waiter registered=\(socket.hasWaiter)")
+        socket.push(#"{"event_type":"interaction.completed"}"#)
+        let event = await events.next()
+        XCTAssertEqual(event, .interactionCompleted)
+        XCTAssertTrue(socket.didClose)
+    }
+}
+
+@MainActor
+final class HangupInterleavingReproTests: XCTestCase {
+    private func frame(_ text: String) throws -> JSONValue {
+        try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
+    }
+
+    /// Hang up while attaching, with the client's first receive parked at the
+    /// gate; the `connected` frame is pushed while it is parked.
+    private func forcedHangup<S: GeminiLiveSocket & Sendable>(
+        socket: S,
+        gate: OneShotGate,
+        push: (String) -> Void,
+        sentFrames: () -> [String]
+    ) async throws -> [String?] {
+        let client = try LiveInteractionsWebSocketClient(session: interactionFixture(.websocket, duplex: true)) { _ in socket }
+        var events = client.events.makeAsyncIterator()
+        client.connect()
+        await gate.waitUntilHit()
+        XCTAssertEqual(gate.hitOnMainThread, false, "receive() ran on the main thread")
+        client.close()
+        push(#"{"event_type":"interaction.connected"}"#)
+        gate.release()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while sentFrames().count < 2 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let types = try sentFrames().map { try frame($0)["event_type"]?.stringValue }
+        push(#"{"event_type":"interaction.completed"}"#)
+        let event = await events.next()
+        XCTAssertEqual(event, .interactionCompleted)
+        return types
+    }
+
+    func testLegacyFakePushBetweenBufferCheckAndWaiterRegistration() async throws {
+        let socket = LegacyFakeGeminiLiveSocket()
+        let gate = OneShotGate()
+        socket.onReceiveChecked = { gate.hit() }
+        let types = try await forcedHangup(socket: socket, gate: gate, push: { socket.push($0) },
+                                           sentFrames: { socket.sentFrames })
+        XCTAssertEqual(types, ["interaction.connect", "interaction.complete"],
+                       "PROBE buffered=\(socket.bufferedCount) waiter=\(socket.hasWaiter)")
+    }
+
+    func testCurrentFakePushBeforeAtomicReceiveCheck() async throws {
+        let socket = FakeGeminiLiveSocket()
+        let gate = OneShotGate()
+        socket.beforeReceiveCheck = { gate.hit() }
+        let types = try await forcedHangup(socket: socket, gate: gate, push: { socket.push($0) },
+                                           sentFrames: { socket.sentFrames })
+        XCTAssertEqual(types, ["interaction.connect", "interaction.complete"])
+    }
+
+    func testCurrentFakePushAfterAtomicWaiterRegistration() async throws {
+        let socket = FakeGeminiLiveSocket()
+        let gate = OneShotGate()
+        socket.afterReceiveRegistration = { gate.hit() }
+        let types = try await forcedHangup(socket: socket, gate: gate, push: { socket.push($0) },
+                                           sentFrames: { socket.sentFrames })
+        XCTAssertEqual(types, ["interaction.connect", "interaction.complete"])
+    }
+}

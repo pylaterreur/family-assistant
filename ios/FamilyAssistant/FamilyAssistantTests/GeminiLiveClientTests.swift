@@ -33,10 +33,22 @@ final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
         var suspendSend = false
         var onSendSuspended: (@Sendable () -> Void)?
         var sendWaiter: CheckedContinuation<Void, Error>?
+        var beforeReceiveCheck: (@Sendable () -> Void)?
+        var afterReceiveRegistration: (@Sendable () -> Void)?
     }
 
     private let lock = NSLock()
     private var state = State()
+
+    var beforeReceiveCheck: (@Sendable () -> Void)? {
+        get { lock.withLock { state.beforeReceiveCheck } }
+        set { lock.withLock { state.beforeReceiveCheck = newValue } }
+    }
+
+    var afterReceiveRegistration: (@Sendable () -> Void)? {
+        get { lock.withLock { state.afterReceiveRegistration } }
+        set { lock.withLock { state.afterReceiveRegistration = newValue } }
+    }
 
     var sentFrames: [String] {
         lock.withLock { state.sentFrames }
@@ -95,6 +107,8 @@ final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
     func receive() async throws -> Data? {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data?, Error>) in
+                let before = lock.withLock { state.beforeReceiveCheck }
+                before?()
                 let immediate: Result<Data?, Error>? = lock.withLock {
                     if state.didClose || Task.isCancelled {
                         return .failure(CancellationError())
@@ -107,6 +121,9 @@ final class FakeGeminiLiveSocket: GeminiLiveSocket, @unchecked Sendable {
                 }
                 if let immediate {
                     continuation.resume(with: immediate)
+                } else {
+                    let after = lock.withLock { state.afterReceiveRegistration }
+                    after?()
                 }
             }
         } onCancel: {
