@@ -1,4 +1,4 @@
-name: Scratch WebKit bound repro
+name: Scratch WebKit bound follow-up
 on:
   push:
     branches: [scratch/ios-webkit-bound-repro]
@@ -6,12 +6,8 @@ permissions:
   contents: read
 env:
   BASE_SHA: f2b2d4c9d349ad0312af2d1f971a7d212401d90c
-  NEW_TESTS: >-
-    -only-testing:FamilyAssistantTests/AuthManagerTests/testLoginSignsInWhenWebKitNeverTakesTheSessionCookies
-    -only-testing:FamilyAssistantTests/AuthManagerTests/testLoginFailsWhenTheSessionBridgeIsRejected
-    -only-testing:FamilyAssistantTests/AuthManagerTests/testLogoutSignsOutWhenWebKitNeverFinishesClearingWebsiteData
 jobs:
-  repro:
+  followup:
     runs-on: macos-26-intel
     timeout-minutes: 120
     defaults:
@@ -21,9 +17,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
-          fetch-depth: 3
+          fetch-depth: 0
       - name: Show toolchain
-        run: xcodebuild -version
+        run: |
+          xcodebuild -version
+          git log --oneline -4
       - name: Ensure watchOS platform is installed
         run: |
           if xcrun simctl list runtimes | grep -q 'watchOS'; then
@@ -31,6 +29,16 @@ jobs:
           else
             xcodebuild -downloadPlatform watchOS
           fi
+      - name: Build watch app and complications with the fix (as CI's watch-build job)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project FamilyAssistant.xcodeproj \
+            -scheme FamilyAssistantWatch \
+            -destination 'generic/platform=watchOS' \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedDataWatch" \
+            -clonedSourcePackagesDirPath "${RUNNER_TEMP}/SourcePackages" \
+            CODE_SIGNING_ALLOWED=NO
       - name: Select iOS simulator
         id: sim
         run: |
@@ -51,12 +59,11 @@ jobs:
             exit 1
           fi
           echo "udid=$UDID" >> "$GITHUB_OUTPUT"
-      - name: Put back the base AuthManager.swift (tests stay new)
+      - name: Put back the base AuthManager.swift
         run: |
-          git cat-file -e "$BASE_SHA^{commit}" || git fetch --no-tags --depth=1 origin "$BASE_SHA"
           git checkout "$BASE_SHA" -- FamilyAssistant/Auth/AuthManager.swift
           git status --short
-      - name: Build for testing (before)
+      - name: Build for testing (base)
         run: |
           set -o pipefail
           xcodebuild build-for-testing \
@@ -65,7 +72,25 @@ jobs:
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
             -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
             -clonedSourcePackagesDirPath "${RUNNER_TEMP}/SourcePackages" \
-            -testProductsPath "${RUNNER_TEMP}/before.xctestproducts" \
+            -testProductsPath "${RUNNER_TEMP}/base.xctestproducts" \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=YES \
+            ARCHS=x86_64 \
+            DEBUG_INFORMATION_FORMAT=dwarf
+      - name: Restore the fixed AuthManager.swift
+        run: |
+          git checkout HEAD -- FamilyAssistant/Auth/AuthManager.swift
+          git status --short
+      - name: Build for testing (fix)
+        run: |
+          set -o pipefail
+          xcodebuild build-for-testing \
+            -project FamilyAssistant.xcodeproj \
+            -scheme FamilyAssistant \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            -clonedSourcePackagesDirPath "${RUNNER_TEMP}/SourcePackages" \
+            -testProductsPath "${RUNNER_TEMP}/fix.xctestproducts" \
             CODE_SIGNING_ALLOWED=NO \
             ONLY_ACTIVE_ARCH=YES \
             ARCHS=x86_64 \
@@ -74,66 +99,31 @@ jobs:
         run: |
           xcrun simctl boot "${{ steps.sim.outputs.udid }}" || true
           xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
-      - name: New tests before the fix (stall tests expected to fail)
+      - name: ChatLayoutBudgetTests on the base
         continue-on-error: true
         run: |
           set -o pipefail
           xcodebuild test-without-building \
-            -testProductsPath "${RUNNER_TEMP}/before.xctestproducts" \
+            -testProductsPath "${RUNNER_TEMP}/base.xctestproducts" \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            $NEW_TESTS \
-            -resultBundlePath "${RUNNER_TEMP}/before.xcresult"
-      - name: Restore the fixed AuthManager.swift
-        run: |
-          git checkout HEAD -- FamilyAssistant/Auth/AuthManager.swift
-          git status --short
-      - name: Build for testing (after)
-        run: |
-          set -o pipefail
-          xcodebuild build-for-testing \
-            -project FamilyAssistant.xcodeproj \
-            -scheme FamilyAssistant \
-            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
-            -clonedSourcePackagesDirPath "${RUNNER_TEMP}/SourcePackages" \
-            -testProductsPath "${RUNNER_TEMP}/after.xctestproducts" \
-            CODE_SIGNING_ALLOWED=NO \
-            ONLY_ACTIVE_ARCH=YES \
-            ARCHS=x86_64 \
-            DEBUG_INFORMATION_FORMAT=dwarf
-      - name: New tests after the fix, 20 iterations
+            -only-testing:FamilyAssistantTests/ChatLayoutBudgetTests \
+            -resultBundlePath "${RUNNER_TEMP}/layout-base.xcresult"
+      - name: ChatLayoutBudgetTests with the fix
+        continue-on-error: true
         run: |
           set -o pipefail
           xcodebuild test-without-building \
-            -testProductsPath "${RUNNER_TEMP}/after.xctestproducts" \
+            -testProductsPath "${RUNNER_TEMP}/fix.xctestproducts" \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            $NEW_TESTS \
-            -test-iterations 20 \
-            -resultBundlePath "${RUNNER_TEMP}/after.xcresult"
-      - name: AuthManagerTests after the fix, 5 iterations
+            -only-testing:FamilyAssistantTests/ChatLayoutBudgetTests \
+            -resultBundlePath "${RUNNER_TEMP}/layout-fix.xcresult"
+      - name: Unmodified hangup test, 300 iterations, no earlier crash
+        continue-on-error: true
         run: |
           set -o pipefail
           xcodebuild test-without-building \
-            -testProductsPath "${RUNNER_TEMP}/after.xctestproducts" \
+            -testProductsPath "${RUNNER_TEMP}/fix.xctestproducts" \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            -only-testing:FamilyAssistantTests/AuthManagerTests \
-            -test-iterations 5 \
-            -resultBundlePath "${RUNNER_TEMP}/after-class.xcresult"
-      - name: Full unit-test bundle after the fix (as CI's unit-tests job)
-        run: |
-          set -o pipefail
-          xcodebuild test-without-building \
-            -testProductsPath "${RUNNER_TEMP}/after.xctestproducts" \
-            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            -only-testing:FamilyAssistantTests \
-            -resultBundlePath "${RUNNER_TEMP}/after-unit.xcresult"
-      - name: Build watch app and complications after the fix (as CI's watch-build job)
-        run: |
-          set -o pipefail
-          xcodebuild build \
-            -project FamilyAssistant.xcodeproj \
-            -scheme FamilyAssistantWatch \
-            -destination 'generic/platform=watchOS' \
-            -derivedDataPath "${RUNNER_TEMP}/DerivedDataWatch" \
-            -clonedSourcePackagesDirPath "${RUNNER_TEMP}/SourcePackages" \
-            CODE_SIGNING_ALLOWED=NO
+            -only-testing:FamilyAssistantTests/LiveInteractionsTests/testHangupWhileAttachingCompletesWithoutStartingMedia \
+            -test-iterations 300 \
+            -resultBundlePath "${RUNNER_TEMP}/hangup-current.xcresult"
